@@ -1,0 +1,112 @@
+name: Build the Runman Alpine 3.25 production feed
+on:
+  push:
+    branches: [ops/runman-325-20261230]
+    paths: ['.github/workflows/runman-325.yml', 'scripts/test-runman-sshd.sh']
+permissions:
+  contents: read
+env:
+  SERIAL: ${{ github.run_id }}_${{ github.run_attempt }}
+  SSH_APK: 10.6_p2-r0
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, cpu: x86_64, elf: x86-64 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, cpu: aarch64, elf: ARM aarch64 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: podcctv/runman-agent
+          ref: 4cf7deff4059e6fc490ee3f75ead7030eaa31dd6
+          path: agent
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: lxc/distrobuilder
+          ref: 9c74504399cbd09514c62a49d43ff0cf72619ecf
+          path: distrobuilder-src
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: distrobuilder-src/go.mod
+          cache: false
+      - name: Prepare production builder
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "${{ matrix.cpu }}"
+          test "$(cat agent/images/alpine.lock)" = "3.25 $SSH_APK"
+          test "$(cat VERSION)" = 3.24
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc debootstrap rsync gpg squashfs-tools zstd make build-essential sshpass
+          (cd distrobuilder-src && make)
+          sudo install -m 0755 "$(go env GOPATH)/bin/distrobuilder" /usr/local/bin/distrobuilder
+      - name: Build only the Runman root filesystem from the production recipe
+        run: |
+          set -euo pipefail
+          sed -i 's/^  release: 3\.24$/  release: 3.25/' incus/image.yaml
+          grep -Fx '  release: 3.25' incus/image.yaml
+          echo 3.25 > VERSION
+          sudo bash scripts/build-incus.sh alpine "${{ matrix.arch }}"
+      - name: Check production features, OpenSSH lock, host keys and architecture
+        run: |
+          set -euo pipefail
+          src=output/incus/alpine/${{ matrix.arch }}
+          test "$(tar -xOf "$src/incus.tar.xz" metadata.yaml | awk '/^architecture:/ {print $2; exit}')" = "${{ matrix.cpu }}"
+          root="$RUNNER_TEMP/rootfs"
+          sudo unsquashfs -no-progress -d "$root" "$src/rootfs.squashfs"
+          file -L "$root/bin/sh" | grep -F '${{ matrix.elf }}'
+          test -x "$root/usr/bin/cloud-init" && test -x "$root/usr/bin/htop" || exit 1
+          grep -F 'datasource_list: [ LXD, None ]' "$root/etc/cloud/cloud.cfg.d/90-incus-datasource.cfg"
+          grep -F 'TERM=xterm-256color' "$root/etc/profile.d/20-terminal-fallback.sh"
+          test -x "$root/etc/init.d/incus-cloud-init-compat"
+          test -L "$root/etc/runlevels/default/sshd"
+          grep -Fx 'PermitRootLogin yes' "$root/etc/ssh/sshd_config"
+          grep -Fx 'PasswordAuthentication yes' "$root/etc/ssh/sshd_config"
+          sudo bash scripts/package-runman-rootfs.sh "$root" "${{ matrix.arch }}" "$SERIAL" "$SSH_APK" output/runman
+          archive=output/runman/rootfs-alpine-${{ matrix.arch }}-$SERIAL.tar.zst
+          sudo bash agent/images/test-native.sh "$archive"
+          sudo unshare --mount --net --propagation private bash scripts/test-runman-sshd.sh "$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runman-${{ matrix.arch }}
+          path: output/runman/*.tar.zst
+          if-no-files-found: error
+          retention-days: 3
+  feed:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: runman-*
+          merge-multiple: true
+          path: archives
+      - name: Generate and validate the two-architecture feed
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-runman-feed.py --input-dir archives --output-dir feed --version 3.25 --serial "$SERIAL"
+          python3 scripts/validate-runman-feed.py feed
+          jq -c '.images[]' feed/images.json
+          tar -czf runman-feed.tar.gz -C feed .
+          sha256sum runman-feed.tar.gz
+      - name: Publish a versioned Runman feed only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="runman-3.25-$SERIAL"
+          gh release create "$tag" runman-feed.tar.gz --target "$GITHUB_SHA" --latest=false --title "Runman Alpine 3.25 ($SERIAL)" --notes "Runman Alpine templates for amd64 and arm64. OpenSSH server $SSH_APK. SHA-256: $(sha256sum runman-feed.tar.gz | cut -d' ' -f1)"
+          gh release download "$tag" -p runman-feed.tar.gz -D downloaded
+          cmp runman-feed.tar.gz downloaded/runman-feed.tar.gz
