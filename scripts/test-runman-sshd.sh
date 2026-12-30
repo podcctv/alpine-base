@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Disposable, loopback-only namespace. Neither passwords nor host keys are packed.
 set -euo pipefail
+source agent/images/alpine-guard.sh
+load_alpine_policy agent/images/alpine.lock
+trap 'echo "SSH check failed on line $LINENO" >&2' ERR
 ip link set lo up
 work=$(mktemp -d)
 pid=
@@ -17,6 +20,8 @@ last=''
 for instance in 1 2; do
     mkdir "$root"
     tar --zstd -xf "$1" -C "$root"
+    check_alpine_rootfs "$root" "$(uname -m)"
+    test -L "$root/etc/runlevels/default/sshd"
     mkdir -p "$root/run/sshd" "$root/proc" "$root/dev"
     mount --bind /dev "$root/dev"
     mount -t proc proc "$root/proc"
@@ -26,13 +31,16 @@ for instance in 1 2; do
     test "$fingerprint" != "$last"
     last=$fingerprint
     echo "[127.0.0.1]:22222 $(cat "$root/etc/ssh/ssh_host_ed25519_key.pub")" > "$work/hosts"
+    chroot "$root" /usr/sbin/sshd -t
     chroot "$root" /usr/sbin/sshd -T > "$work/effective"
+    grep -Fxi 'permitrootlogin yes' "$work/effective"
+    grep -Fxi 'passwordauthentication yes' "$work/effective"
     grep -Fxi 'pubkeyauthentication yes' "$work/effective"
     grep -Fxi 'permitemptypasswords no' "$work/effective"
     password=$(openssl rand -hex 24)
     printf 'root:%s\n' "$password" | chroot "$root" /bin/sh -c chpasswd
     for boot in 1 2; do
-        chroot "$root" /usr/sbin/sshd -D -e -p 22222 -o ListenAddress=127.0.0.1 &
+        chroot "$root" /usr/sbin/sshd -D -e -p 22222 &
         pid=$!
         sleep 1
         result=$(SSHPASS="$password" sshpass -e ssh -p 22222 -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/hosts" -o HostKeyAlgorithms=ssh-ed25519 -o PreferredAuthentications=password -o PubkeyAuthentication=no root@127.0.0.1 'id -u')

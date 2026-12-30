@@ -71,7 +71,6 @@ jobs:
           grep -Fx 'PasswordAuthentication yes' "$root/etc/ssh/sshd_config"
           sudo bash scripts/package-runman-rootfs.sh "$root" "${{ matrix.arch }}" "$SERIAL" "$SSH_APK" output/runman
           archive=output/runman/rootfs-alpine-${{ matrix.arch }}-$SERIAL.tar.zst
-          sudo bash agent/images/test-native.sh "$archive"
           sudo unshare --mount --net --propagation private bash scripts/test-runman-sshd.sh "$archive"
       - uses: actions/upload-artifact@v4
         with:
