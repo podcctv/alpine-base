@@ -10,7 +10,6 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DISTRO="${1:-alpine}"
 case "$DISTRO" in
     alpine)
-        VERSION="$(cat "$REPO_ROOT/VERSION" | tr -d '[:space:]')"
         CONTAINERFILE="$REPO_ROOT/podman/Containerfile"
         IMAGE_NAME="alpine-base"
         shift || true
@@ -23,11 +22,18 @@ case "$DISTRO" in
         ;;
     *)
         # Compatibility with ./scripts/build-podman.sh localhost/alpine-base:tag
-        VERSION="$(cat "$REPO_ROOT/VERSION" | tr -d '[:space:]')"
         CONTAINERFILE="$REPO_ROOT/podman/Containerfile"
         IMAGE_NAME="alpine-base"
         ;;
 esac
+if [[ $IMAGE_NAME == alpine-base ]]; then
+    source "$REPO_ROOT/scripts/alpine-policy.sh"
+    VERSION=$ALPINE_VERSION
+    grep -Fxq "FROM docker.io/library/alpine:$VERSION" "$CONTAINERFILE" || {
+        echo "Podman base does not match alpine.lock" >&2
+        exit 1
+    }
+fi
 TAG="${1:-localhost/${IMAGE_NAME}:${VERSION}-test}"
 
 echo "=========================================="
@@ -38,7 +44,20 @@ echo " Tag:           $TAG"
 echo ""
 
 # Build
-podman build -t "$TAG" -f "$CONTAINERFILE" "$REPO_ROOT"
+if [[ $IMAGE_NAME == alpine-base ]]; then
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    podman build --iidfile "$work/id" -f "$CONTAINERFILE" "$REPO_ROOT"
+    image=$(cat "$work/id")
+    for path in etc/alpine-release lib/apk/db/installed; do
+        mkdir -p "$work/${path%/*}"
+        podman run --rm --network=none --read-only --entrypoint /bin/cat "$image" "/$path" > "$work/$path"
+    done
+    check_alpine_packages "$work" "$(uname -m)"
+    podman tag "$image" "$TAG"
+else
+    podman build -t "$TAG" -f "$CONTAINERFILE" "$REPO_ROOT"
+fi
 
 echo ""
 echo "=== Podman build complete ==="

@@ -2,26 +2,45 @@ name: Build & Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/alpine-*']
     tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '27 1 * * 1'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 env:
-  ALPINE_VERSION: "3.24"
+  SERIAL: ${{ github.run_id }}_${{ github.run_attempt }}
   DEBIAN_VERSION: "13"
-  ALPINE_OPENSSH_FIXED_VERSION: "10.3_p1-r2"
   DISTROBUILDER_COMMIT: "9c74504399cbd09514c62a49d43ff0cf72619ecf"
 
 jobs:
   validate:
     name: Validate Files
     runs-on: ubuntu-latest
+    outputs:
+      alpine: ${{ steps.policy.outputs.alpine }}
+      ssh: ${{ steps.policy.outputs.ssh }}
     steps:
       - uses: actions/checkout@v7
       - name: Check declared releases and SSH policy
+        id: policy
         run: |
+          source scripts/alpine-policy.sh
+          echo "alpine=$ALPINE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "ssh=$ALPINE_OPENSSH_FIXED_VERSION" >> "$GITHUB_OUTPUT"
+          echo "ALPINE_VERSION=$ALPINE_VERSION" >> "$GITHUB_ENV"
+          grep -Fx "  release: $ALPINE_VERSION" incus/image.yaml
+          grep -Fx "FROM docker.io/library/alpine:$ALPINE_VERSION" podman/Containerfile
+          python3 -c 'import sys; sys.path.insert(0,"scripts"); import sync_runman as s; assert open("alpine.lock").read().split()==[s.ALPINE,s.OPENSSH]'
           test "$(tr -d '[:space:]' < VERSION)" = "$ALPINE_VERSION"
           test "$(tr -d '[:space:]' < debian/VERSION)" = "$DEBIAN_VERSION"
           for f in common/sshd_config debian/incus.yaml; do
@@ -29,9 +48,9 @@ jobs:
             grep -q '^ *PasswordAuthentication yes' "$f"
             grep -q '^ *PermitEmptyPasswords no' "$f"
           done
-          ! grep -q '^ *UsePAM ' common/sshd_config
+          if grep -q '^ *UsePAM ' common/sshd_config; then exit 1; fi
           grep -q 'UsePAM no' debian/Containerfile
-          ! grep -q '^ *UsePAM ' incus/image.yaml
+          if grep -q '^ *UsePAM ' incus/image.yaml; then exit 1; fi
           grep -q 'cloud-init' incus/image.yaml
           grep -q 'htop' incus/image.yaml
           grep -q 'ncurses-terminfo-base' incus/image.yaml
@@ -41,7 +60,9 @@ jobs:
       - name: Shell and Python syntax checks
         run: |
           for f in common/setup-base.sh podman/entrypoint.sh scripts/*.sh; do bash -n "$f"; done
-          python3 -m py_compile scripts/generate-streams.py scripts/generate-runman-feed.py scripts/validate-runman-feed.py scripts/validate-streams.py
+          python3 -m py_compile scripts/*.py
+          bash scripts/test-alpine-policy.sh
+          python3 -m unittest discover -v -s scripts -p 'test_*.py'
       - name: Validate combined Alpine and Debian simple-streams
         run: |
           for spec in alpine-amd64 alpine-arm64 debian-amd64 debian-arm64; do
@@ -56,10 +77,11 @@ jobs:
             --image debian:${DEBIAN_VERSION}:arm64:/tmp/debian-arm64
           python3 scripts/validate-streams.py /tmp/streams
           python3 - <<'PY'
-          import json
+          import json, os
+          alpine = os.environ["ALPINE_VERSION"]
           with open('/tmp/streams/streams/v1/images.json') as f:
               assert set(json.load(f)['products']) == {
-                  'alpine:3.24:amd64:default', 'alpine:3.24:arm64:default',
+                  f'alpine:{alpine}:amd64:default', f'alpine:{alpine}:arm64:default',
                   'debian:13:amd64:default', 'debian:13:arm64:default',
               }
           PY
@@ -73,54 +95,38 @@ jobs:
     name: Build Podman ${{ matrix.distro }} image
     needs: validate
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - { distro: alpine, version: "3.24", image: alpine-base }
+          - { distro: alpine, version: "${{ needs.validate.outputs.alpine }}", image: alpine-base }
           - { distro: debian, version: "13", image: debian-base }
     steps:
       - uses: actions/checkout@v7
       - name: Install Podman
-        run: sudo apt-get update && sudo apt-get install -y podman
+        run: sudo apt-get update && sudo apt-get install -y podman sshpass
       - name: Build OCI image
         run: ./scripts/build-podman.sh "${{ matrix.distro }}" "localhost/${{ matrix.image }}:${{ matrix.version }}-test"
       - name: Test SSH password image contract
         run: |
-          printf '%s' 'TestPassword123!' >/tmp/root_password
-          podman secret create root_password /tmp/root_password
-          podman run -d --name image-ci-test -p 2222:22 --secret root_password,target=root_password \
+          password=$(openssl rand -hex 24)
+          printf '%s' "$password" | podman secret create root_password -
+          podman run -d --name image-ci-test -p 127.0.0.1:2222:22 --secret root_password,target=root_password \
             "localhost/${{ matrix.image }}:${{ matrix.version }}-test"
-          sleep 5
-          test "$(podman inspect image-ci-test --format='{{.State.Status}}')" = running
-          podman exec image-ci-test sh -c 'ss -lntp | grep :22 || netstat -tlnp | grep :22'
-          podman exec image-ci-test sshd -T | grep '^permitrootlogin yes'
-          podman exec image-ci-test sshd -T | grep '^passwordauthentication yes'
-          if [ "${{ matrix.distro }}" = alpine ]; then
-            installed="$(podman exec image-ci-test awk '
-              /^P:openssh-server$/ { wanted=1; next }
-              wanted && /^V:/ { sub(/^V:/, ""); print; exit }
-              wanted && /^[A-Z]:/ { wanted=0 }
-            ' /lib/apk/db/installed)"
-            printf 'Built OpenSSH server package version: %s\n' "$installed"
-            test "$installed" = "$ALPINE_OPENSSH_FIXED_VERSION"
-          fi
-      - name: Push to GHCR
-        if: github.event_name != 'pull_request'
-        run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
-          stable="ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ matrix.version }}"
-          latest="ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:latest"
-          podman tag "localhost/${{ matrix.image }}:${{ matrix.version }}-test" "$stable"
-          podman tag "localhost/${{ matrix.image }}:${{ matrix.version }}-test" "$latest"
-          podman push "$stable" && podman push "$latest"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            immutable="ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ matrix.version }}-${GITHUB_REF#refs/tags/v}"
-            podman tag "localhost/${{ matrix.image }}:${{ matrix.version }}-test" "$immutable"
-            podman push "$immutable"
-          fi
+          for start in 1 2; do
+            sleep 4
+            test "$(podman inspect image-ci-test --format='{{.State.Status}}')" = running
+            podman exec image-ci-test sh -c 'ss -lntp | grep :22 || netstat -tlnp | grep :22'
+            podman exec image-ci-test /usr/sbin/sshd -T > "$RUNNER_TEMP/sshd"
+            grep -Fxi 'permitrootlogin yes' "$RUNNER_TEMP/sshd"
+            grep -Fxi 'passwordauthentication yes' "$RUNNER_TEMP/sshd"
+            grep -Fxi 'permitemptypasswords no' "$RUNNER_TEMP/sshd"
+            echo "[127.0.0.1]:2222 $(podman exec image-ci-test cat /etc/ssh/ssh_host_ed25519_key.pub)" > "$RUNNER_TEMP/hosts"
+            test "$(SSHPASS="$password" sshpass -e ssh -p 2222 -o PreferredAuthentications=password \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" \
+              -o HostKeyAlgorithms=ssh-ed25519 root@127.0.0.1 'id -u')" = 0
+            if [[ $start == 1 ]]; then podman restart image-ci-test; fi
+          done
       - name: Save OCI image artifact
         run: |
           mkdir -p output/podman
@@ -142,10 +148,11 @@ jobs:
     needs: validate
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - { distro: alpine, version: "3.24", arch: amd64, metadata_arch: x86_64, elf_pattern: x86-64, runner: ubuntu-24.04 }
-          - { distro: alpine, version: "3.24", arch: arm64, metadata_arch: aarch64, elf_pattern: "ARM aarch64", runner: ubuntu-24.04-arm }
+          - { distro: alpine, version: "${{ needs.validate.outputs.alpine }}", arch: amd64, metadata_arch: x86_64, elf_pattern: x86-64, runner: ubuntu-24.04 }
+          - { distro: alpine, version: "${{ needs.validate.outputs.alpine }}", arch: arm64, metadata_arch: aarch64, elf_pattern: "ARM aarch64", runner: ubuntu-24.04-arm }
           - { distro: debian, version: "13", arch: amd64, metadata_arch: x86_64, elf_pattern: x86-64, runner: ubuntu-24.04 }
           - { distro: debian, version: "13", arch: arm64, metadata_arch: aarch64, elf_pattern: "ARM aarch64", runner: ubuntu-24.04-arm }
     steps:
@@ -165,12 +172,14 @@ jobs:
       - name: Install distrobuilder
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc debootstrap rsync gpg squashfs-tools zstd make build-essential
+          sudo apt-get install -y gcc debootstrap rsync gpg squashfs-tools zstd sshpass make build-essential
           (cd distrobuilder-src && make)
           sudo install -m 0755 "$(go env GOPATH)/bin/distrobuilder" /usr/local/bin/distrobuilder
           distrobuilder --version
       - name: Build Incus image
-        run: sudo ./scripts/build-incus.sh "${{ matrix.distro }}" "${{ matrix.arch }}"
+        run: |
+          test "$(uname -m)" = "${{ matrix.metadata_arch }}"
+          sudo bash scripts/build-incus.sh "${{ matrix.distro }}" "${{ matrix.arch }}"
       - name: Verify Incus rootfs image contract
         run: |
           metadata="output/incus/${{ matrix.distro }}/${{ matrix.arch }}/incus.tar.xz"
@@ -188,12 +197,8 @@ jobs:
             test -x "$root/usr/bin/htop"
             test -f "$root/etc/profile.d/20-terminal-fallback.sh"
             grep -q 'TERM=xterm-256color' "$root/etc/profile.d/20-terminal-fallback.sh"
-            openssh_version="$(awk '
-              /^P:openssh-server$/ { wanted=1; next }
-              wanted && /^V:/ { sub(/^V:/, ""); print; exit }
-              wanted && /^[A-Z]:/ { wanted=0 }
-            ' "$root/lib/apk/db/installed")"
-            test "$openssh_version" = "$ALPINE_OPENSSH_FIXED_VERSION"
+            test -x "$root/etc/init.d/incus-cloud-init-compat"
+            test -L "$root/etc/runlevels/default/sshd"
           else
             test -x "$root/usr/sbin/sshd" && test -e "$root/lib/systemd/system/ssh.service"
           fi
@@ -201,9 +206,11 @@ jobs:
         if: matrix.distro == 'alpine'
         run: |
           root="/tmp/${{ matrix.distro }}-${{ matrix.arch }}-incus-rootfs"
-          serial="${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
-          sudo bash scripts/package-runman-rootfs.sh "$root" "${{ matrix.arch }}" "$serial" \
+          source scripts/alpine-policy.sh
+          sudo bash scripts/package-runman-rootfs.sh "$root" "${{ matrix.arch }}" "$SERIAL" \
             "$ALPINE_OPENSSH_FIXED_VERSION" output/runman
+          archive="output/runman/rootfs-alpine-${{ matrix.arch }}-$SERIAL.tar.zst"
+          sudo unshare --mount --net --propagation private bash scripts/test-runman-sshd.sh "$archive"
       - uses: actions/upload-artifact@v7
         if: matrix.distro == 'alpine'
         with:
@@ -218,30 +225,29 @@ jobs:
             output/incus/${{ matrix.distro }}/${{ matrix.arch }}/rootfs.squashfs
           if-no-files-found: error
 
-  release:
-    name: Create GitHub Release
-    needs: [build-podman, build-incus]
-    runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    permissions:
-      contents: write
-      packages: write
+  assemble:
+    name: Validate and assemble release
+    needs: [validate, build-podman, build-incus]
+    runs-on: ubuntu-24.04
+    env:
+      ALPINE_VERSION: ${{ needs.validate.outputs.alpine }}
+      ALPINE_OPENSSH_FIXED_VERSION: ${{ needs.validate.outputs.ssh }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
-        with: { name: alpine-3.24-amd64-incus, path: output/incus/alpine/amd64 }
+        with: { name: "alpine-${{ needs.validate.outputs.alpine }}-amd64-incus", path: output/incus/alpine/amd64 }
       - uses: actions/download-artifact@v8
-        with: { name: alpine-3.24-arm64-incus, path: output/incus/alpine/arm64 }
+        with: { name: "alpine-${{ needs.validate.outputs.alpine }}-arm64-incus", path: output/incus/alpine/arm64 }
       - uses: actions/download-artifact@v8
         with: { name: debian-13-amd64-incus, path: output/incus/debian/amd64 }
       - uses: actions/download-artifact@v8
         with: { name: debian-13-arm64-incus, path: output/incus/debian/arm64 }
       - uses: actions/download-artifact@v8
-        with: { name: alpine-3.24-amd64-runman, path: output/runman }
+        with: { name: "alpine-${{ needs.validate.outputs.alpine }}-amd64-runman", path: output/runman }
       - uses: actions/download-artifact@v8
-        with: { name: alpine-3.24-arm64-runman, path: output/runman }
+        with: { name: "alpine-${{ needs.validate.outputs.alpine }}-arm64-runman", path: output/runman }
       - uses: actions/download-artifact@v8
-        with: { name: alpine-3.24-podman, path: output/podman }
+        with: { name: "alpine-${{ needs.validate.outputs.alpine }}-podman", path: output/podman }
       - uses: actions/download-artifact@v8
         with: { name: debian-13-podman, path: output/podman }
       - name: Install Runman archive validator
@@ -261,36 +267,95 @@ jobs:
             --version "$ALPINE_VERSION" --serial "$runman_serial"
           python3 scripts/validate-runman-feed.py incus-server/www/runman
           tar -czf runman-feed.tar.gz -C incus-server/www/runman .
-          tar -czf incus-streams.tar.gz -C incus-server/www .
+          tar -czf incus-streams.tar.gz -C incus-server/www images streams runman
           # Keep the original Alpine asset names for existing install.sh users.
           cp output/incus/alpine/amd64/incus.tar.xz incus.tar.xz
           cp output/incus/alpine/amd64/rootfs.squashfs rootfs.squashfs
-          cp output/incus/alpine/arm64/incus.tar.xz alpine-3.24-arm64-incus.tar.xz
-          cp output/incus/alpine/arm64/rootfs.squashfs alpine-3.24-arm64-rootfs.squashfs
+          cp output/incus/alpine/arm64/incus.tar.xz alpine-${ALPINE_VERSION}-arm64-incus.tar.xz
+          cp output/incus/alpine/arm64/rootfs.squashfs alpine-${ALPINE_VERSION}-arm64-rootfs.squashfs
           cp output/incus/debian/amd64/incus.tar.xz debian-13-incus.tar.xz
           cp output/incus/debian/amd64/rootfs.squashfs debian-13-rootfs.squashfs
           cp output/incus/debian/arm64/incus.tar.xz debian-13-arm64-incus.tar.xz
           cp output/incus/debian/arm64/rootfs.squashfs debian-13-arm64-rootfs.squashfs
-      - name: Create Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          mkdir dist
+          mv *.tar.xz *.squashfs *.tar.gz output/podman/*.tar dist/
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path('dist')
+          meta = dict(format=1, commit=os.environ['GITHUB_SHA'], serial=os.environ['SERIAL'],
+                      alpine=os.environ['ALPINE_VERSION'], openssh=os.environ['ALPINE_OPENSSH_FIXED_VERSION'])
+          for name, prefix in [('runman-feed', ''), ('incus-streams', 'streams_')]:
+              path = root / (name + '.tar.gz')
+              meta[prefix+'size'] = path.stat().st_size
+              with path.open('rb') as f:
+                  meta[prefix+'sha256'] = hashlib.file_digest(f, 'sha256').hexdigest()
+          (root/'runman-release.json').write_text(json.dumps(meta, indent=2) + '\n')
+          assert len(list(root.iterdir())) == 13
+          print(meta)
+          PY
+          jq -c '.images[]' incus-server/www/runman/images.json
+          (cd dist && sha256sum * > ../SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tested-release
+          path: |
+            dist/
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 5
+
+  release:
+    name: Publish verified images
+    needs: [validate, assemble]
+    runs-on: ubuntu-24.04
+    if: github.repository == 'podcctv/alpine-base' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    concurrency:
+      group: alpine-base-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    env:
+      ALPINE_VERSION: ${{ needs.validate.outputs.alpine }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with: { name: tested-release, path: . }
+      - name: Verify exact artifacts and publish
         run: |
-          assets=(
-            incus.tar.xz rootfs.squashfs
-            alpine-3.24-arm64-incus.tar.xz alpine-3.24-arm64-rootfs.squashfs
-            debian-13-incus.tar.xz debian-13-rootfs.squashfs
-            debian-13-arm64-incus.tar.xz debian-13-arm64-rootfs.squashfs
-            incus-streams.tar.gz
-            runman-feed.tar.gz
-            output/podman/alpine-base-${ALPINE_VERSION}-podman.tar
-            output/podman/debian-base-${DEBIAN_VERSION}-podman.tar
-          )
+          (cd dist && sha256sum -c ../SHA256SUMS)
+          test "$(jq -r .serial dist/runman-release.json)" = "$SERIAL"
+          test "$(jq -r .commit dist/runman-release.json)" = "$GITHUB_SHA"
+          sudo apt-get update -qq
+          sudo apt-get install -y podman
+          printf '%s' "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_REPOSITORY_OWNER" --password-stdin
+          for distro in alpine debian; do
+            if [[ $distro == alpine ]]; then version=$ALPINE_VERSION; else version=$DEBIAN_VERSION; fi
+            podman load -i "dist/$distro-base-$version-podman.tar"
+            podman image exists "localhost/$distro-base:$version-test"
+          done
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            gh release create "${GITHUB_REF#refs/tags/}" "${assets[@]}" --generate-notes
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
           else
-            gh release delete continuous --yes 2>/dev/null || true
-            gh release create continuous --target "$GITHUB_SHA" --prerelease \
-              --title "Continuous build" \
-              --notes "Rolling Alpine 3.24 + Debian 13 build from ${GITHUB_SHA}." \
-              "${assets[@]}"
+            python3 scripts/publish-continuous.py
           fi
+          for distro in alpine debian; do
+            if [[ $distro == alpine ]]; then version=$ALPINE_VERSION; else version=$DEBIAN_VERSION; fi
+            source_image="localhost/$distro-base:$version-test"
+            remote="ghcr.io/$GITHUB_REPOSITORY_OWNER/$distro-base"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              tags=("$version-$GITHUB_REF_NAME")
+            else
+              tags=("$version" latest)
+            fi
+            for tag in "${tags[@]}"; do
+              if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+                test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+              fi
+              podman push --retry 3 --digestfile "$RUNNER_TEMP/digest" "$source_image" "docker://$remote:$tag"
+              echo "$remote:$tag $(cat "$RUNNER_TEMP/digest")"
+            done
+          done

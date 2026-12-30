@@ -9,7 +9,7 @@
 #
 # 3. On any Incus host, add the remote and launch:
 #      incus remote add alpine-base http://<this-host>:8080 --protocol=simplestreams
-#      incus launch alpine-base:alpine/3.24 my-instance
+#      incus launch alpine-base:alpine/3.25 my-instance
 services:
   incus-streams:
     build: .

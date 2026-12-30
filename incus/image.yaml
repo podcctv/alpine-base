@@ -1,6 +1,6 @@
 image:
   distribution: alpine
-  release: 3.24
+  release: 3.25
 
 source:
   downloader: alpinelinux-http

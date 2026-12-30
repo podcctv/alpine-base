@@ -6,6 +6,7 @@ if [ "$#" -ne 5 ]; then
     exit 2
 fi
 
+source "$(dirname -- "$0")/alpine-policy.sh"
 ROOTFS=$(realpath "$1")
 ARCH=$2
 SERIAL=$3
@@ -13,43 +14,27 @@ EXPECTED_OPENSSH=$4
 OUT=$5
 
 case "$ARCH" in amd64|arm64) ;; *) echo "unsupported architecture: $ARCH" >&2; exit 2 ;; esac
-[[ "$SERIAL" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid serial: $SERIAL" >&2; exit 2; }
-[[ "$EXPECTED_OPENSSH" =~ ^[A-Za-z0-9._+-]+$ ]] || { echo "invalid OpenSSH version" >&2; exit 2; }
-[ -d "$ROOTFS" ] || { echo "rootfs directory does not exist: $ROOTFS" >&2; exit 1; }
-
-DB="$ROOTFS/lib/apk/db/installed"
-[ -s "$DB" ] || { echo "Alpine package database is missing" >&2; exit 1; }
-OPENSSH=$(awk '
-    /^P:openssh-server$/ { wanted=1; next }
-    wanted && /^V:/ { sub(/^V:/, ""); print; exit }
-    wanted && /^[A-Z]:/ { wanted=0 }
-' "$DB")
-[ "$OPENSSH" = "$EXPECTED_OPENSSH" ] || {
-    echo "OpenSSH package version is '$OPENSSH'; expected '$EXPECTED_OPENSSH'" >&2
-    exit 1
+[[ "$SERIAL" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid serial: $SERIAL" >&2; exit 2; }
+[[ "$EXPECTED_OPENSSH" == "$ALPINE_OPENSSH_FIXED_VERSION" ]] || {
+    echo "OpenSSH version argument must match alpine.lock" >&2
+    exit 2
 }
-[ -x "$ROOTFS/sbin/openrc" ] || { echo "OpenRC is missing from rootfs" >&2; exit 1; }
-[ -x "$ROOTFS/etc/init.d/sshd" ] || { echo "OpenRC sshd service is missing from rootfs" >&2; exit 1; }
-[ -s "$ROOTFS/etc/ssh/sshd_config" ] || { echo "sshd_config is missing from rootfs" >&2; exit 1; }
-if compgen -G "$ROOTFS/etc/ssh/ssh_host_*" >/dev/null; then
-    echo "refusing to publish rootfs containing SSH host keys" >&2
-    exit 1
-fi
+check_alpine_rootfs "$ROOTFS" "$ARCH"
 
 mkdir -p "$OUT"
 OUT=$(realpath "$OUT")
 NAME="rootfs-alpine-${ARCH}-${SERIAL}.tar.zst"
-TMP="$OUT/.${NAME}.tmp"
-[ ! -e "$OUT/$NAME" ] || {
+[[ ! -e "$OUT/$NAME" && ! -L "$OUT/$NAME" ]] || {
     echo "refusing to replace existing versioned Runman archive: $OUT/$NAME" >&2
     exit 1
 }
+TMP=$(mktemp "$OUT/.${NAME}.XXXXXXXX")
 trap 'rm -f -- "$TMP"' EXIT
 
 tar --numeric-owner --xattrs --xattrs-include='*' -C "$ROOTFS" -cf - . \
     | zstd -q -19 -T0 -f -o "$TMP"
 [ -s "$TMP" ] || { echo "Runman rootfs archive is empty" >&2; exit 1; }
-mv -f -- "$TMP" "$OUT/$NAME"
-trap - EXIT
+chmod 0644 "$TMP"
+ln -T -- "$TMP" "$OUT/$NAME"
 printf 'Packaged %s (%s bytes) with openssh-server %s\n' \
-    "$OUT/$NAME" "$(stat -c %s "$OUT/$NAME")" "$OPENSSH"
+    "$OUT/$NAME" "$(stat -c %s "$OUT/$NAME")" "$ALPINE_OPENSSH_FIXED_VERSION"

@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import tempfile
 import subprocess
 import sys
 
@@ -24,14 +25,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", required=True, type=pathlib.Path)
     parser.add_argument("--output-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--version", required=True, help="Alpine release, e.g. 3.24")
+    parser.add_argument("--version", required=True, help="Alpine release, e.g. 3.25")
     parser.add_argument("--serial", required=True, help="Unique serial for this exact image build")
     args = parser.parse_args()
 
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.serial):
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}", args.serial):
         parser.error("serial may contain only letters, digits, '.', '_' and '-'")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+", args.version):
-        parser.error("version must be an Alpine major.minor release")
+    validator = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("validate-runman-feed.py"))]
+    branch, _ = subprocess.check_output([*validator, "--policy"], text=True).split()
+    if args.version != branch:
+        parser.error(f"version must match the locked Alpine release {branch}")
     if not args.input_dir.is_dir():
         parser.error(f"input directory does not exist: {args.input_dir}")
 
@@ -44,19 +47,8 @@ def main() -> int:
         if not source.is_file() or source.is_symlink() or source.stat().st_size == 0:
             parser.error(f"missing or invalid {arch} archive: {source}")
 
-        # Check that the payload is a readable tar.zst and contains the runtime
-        # components Runman expects before publishing the manifest that points
-        # to it.
-        listing = subprocess.run(
-            ["tar", "--zstd", "-tf", str(source)],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.splitlines()
-        normalized = {item.lstrip("./") for item in listing}
-        for required in ("etc/ssh/sshd_config", "etc/init.d/sshd", "sbin/openrc"):
-            if required not in normalized:
-                parser.error(f"{arch} archive is missing required path {required}")
+        # Validate actual release, architecture and OpenSSH before publishing.
+        subprocess.run([*validator, "--archive", str(source), arch], check=True)
 
         target = args.output_dir / name
         if target.is_symlink():
@@ -68,9 +60,11 @@ def main() -> int:
                         f"serial {args.serial} already exists with different {arch} bytes"
                     )
             else:
-                temp = target.with_name(f".{target.name}.tmp")
-                shutil.copyfile(source, temp)
-                os.replace(temp, target)
+                with tempfile.TemporaryDirectory(dir=args.output_dir) as staging:
+                    temp = pathlib.Path(staging) / name
+                    shutil.copyfile(source, temp)
+                    temp.chmod(0o644)
+                    os.link(temp, target)
         entries.append(
             {
                 "id": "alpine",
@@ -86,11 +80,13 @@ def main() -> int:
 
     manifest = {"format": "runman-images:1", "images": entries}
     manifest_path = args.output_dir / "images.json"
-    temp_manifest = manifest_path.with_suffix(".json.tmp")
-    temp_manifest.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    os.replace(temp_manifest, manifest_path)
+    with tempfile.TemporaryDirectory(dir=args.output_dir) as staging:
+        temp_manifest = pathlib.Path(staging) / "images.json"
+        temp_manifest.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        temp_manifest.chmod(0o644)
+        os.replace(temp_manifest, manifest_path)
     print(f"Runman feed ready: {manifest_path}")
     for entry in entries:
         print(

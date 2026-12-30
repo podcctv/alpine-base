@@ -5,7 +5,7 @@
 #
 # Prerequisites:
 #   - distrobuilder installed (snap or from source)
-#   - Alpine 3.24 source reachable
+#   - Alpine 3.25 source reachable
 #
 # Output: output/incus/ (incus.tar.xz + rootfs.squashfs)
 
@@ -41,8 +41,14 @@ if [ "$ARCH" != "$NATIVE_ARCH" ]; then
 fi
 case "$DISTRO" in
     alpine)
-        VERSION="$(cat "$REPO_ROOT/VERSION" | tr -d '[:space:]')"
+        source "$REPO_ROOT/scripts/alpine-policy.sh"
+        VERSION=$ALPINE_VERSION
         IMAGE_YAML="$REPO_ROOT/incus/image.yaml"
+        grep -Fxq "  release: $VERSION" "$IMAGE_YAML" || {
+            echo "Incus release does not match alpine.lock" >&2
+            exit 1
+        }
+        command -v unsquashfs >/dev/null || { echo "install squashfs-tools" >&2; exit 1; }
         ;;
     debian)
         VERSION="$(cat "$REPO_ROOT/debian/VERSION" | tr -d '[:space:]')"
@@ -68,6 +74,13 @@ mkdir -p "$OUTPUT_DIR"
 
 # Build
 sudo distrobuilder build-incus "$IMAGE_YAML" "$OUTPUT_DIR"
+if [[ $DISTRO == alpine ]]; then
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    unsquashfs -no-progress -d "$work/root" "$OUTPUT_DIR/rootfs.squashfs" \
+        etc/alpine-release lib/apk/db/installed >/dev/null
+    check_alpine_packages "$work/root" "$ARCH"
+fi
 
 echo ""
 echo "=== Incus build complete ==="
