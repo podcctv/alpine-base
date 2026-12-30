@@ -88,6 +88,9 @@ class IncusSync(unittest.TestCase):
         self.assertFalse(self.urls)
         self.assertFalse((target / "runman").exists())
         self.assertEqual(s["inspect_tree"](target)[0], "10_1")
+        self.www = target
+        s["sync"](target)
+        self.assertEqual(len(set(self.urls)), 20)
 
     def test_rollback_and_retry(self):
         real = s["feed"]["verify_url"]
@@ -124,6 +127,22 @@ class IncusSync(unittest.TestCase):
         self.pack()
         with self.assertRaisesRegex(ValueError, "mismatch"):
             s["sync"](self.www)
+        self.assertEqual(self.prior, self.metadata())
+
+    def test_interrupt_at_swap(self):
+        original = s["swap"]
+        count = 0
+
+        def interrupt(*args):
+            nonlocal count
+            original(*args)
+            count += 1
+            if count == 1:
+                raise KeyboardInterrupt
+
+        with patch.dict(s["promote"].__globals__, swap=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                s["sync"](self.www)
         self.assertEqual(self.prior, self.metadata())
 
     def test_concurrent_publish_and_wrong_product(self):

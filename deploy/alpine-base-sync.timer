@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for tested Alpine Base image updates every 30 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=30min
+RandomizedDelaySec=90s
+
+[Install]
+WantedBy=timers.target

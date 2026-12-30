@@ -120,8 +120,8 @@ def main(work):
         api(route, "PATCH", target_commitish=target, make_latest="false",
             name="Continuous build", body=f"Alpine {meta['alpine']} + Debian 13, OpenSSH {meta['openssh']}\n"
                                          f"Build {meta['serial']} from {target}.")
-        require(tag() == target and all(assets_record == new.get(n) for n, assets_record in
-                ((k, v) for k, v in assets()[1].items() if k in names)), "release mismatch")
+        live = assets()[1]
+        require(tag() == target and all(live.get(n) == new[n] for n in names), "release mismatch")
         download(work / "live", names)
         require(all(digest(work / "live" / n) == expected[n] for n in names), "download mismatch")
     except BaseException:

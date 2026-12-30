@@ -205,12 +205,17 @@ def verify_local(directory, manifest):
         verify_file(directory / item["file"], item["size"], item["sha256"])
 
 
+def verify_assets(manifest, stage):
+    for origin in ORIGINS:
+        for item in manifest["images"]:
+            verify_url(origin + "/" + item["file"], item["size"], item["sha256"], stage)
+
+
 def verify_live(manifest, stage, full=True):
     for origin in ORIGINS:
         require(get_json(origin + "/" + INDEX) == manifest, "Live manifest mismatch: " + origin)
-        if full:
-            for item in manifest["images"]:
-                verify_url(origin + "/" + item["file"], item["size"], item["sha256"], stage)
+    if full:
+        verify_assets(manifest, stage)
 
 
 def save_file(path, stream, size, mode=0o644):
@@ -296,6 +301,9 @@ def install(root, stage, backups, old, new, meta, bootstrap):
                 os.link(candidate / item["file"], dest)
             verify_file(dest, item["size"], item["sha256"])
         syncdir(root)
+        # Clients must be able to fetch both immutable URLs before the index changes.
+        if not bootstrap:
+            verify_assets(new, stage)
         if old is not None:
             verify_local(root, old)
             verify_live(old, stage, full=False)
@@ -354,14 +362,19 @@ def sync(www, bootstrap=False):
         stamp = backups / "last-verified.json"
         if old is not None:
             require(serial_key(serial) >= serial_key(prior), "Refusing serial downgrade")
-            if serial == prior and stamp.exists():
-                receipt = read_json(stamp)
-                if receipt["release"]["serial"] == serial:
-                    require(receipt == {"release": meta, "manifest": old}, "Reused serial with changed content")
-                    # Hash local files on every poll. Remote bytes were verified before
-                    # writing this receipt, so an unchanged release only needs its index.
-                    verify_live(old, stage, full=False)
-                    return "Already verified " + serial
+        if stamp.exists():
+            receipt = read_json(stamp)
+            verified = receipt["release"]["serial"]
+            require(old is not None and serial_key(prior) >= serial_key(verified),
+                    "Live feed is missing or older than the last verified receipt")
+            if prior == verified:
+                require(receipt["manifest"] == old, "Live feed changed at the same serial")
+            if serial == verified:
+                require(receipt["release"] == meta, "Reused serial with changed content")
+                # Hash local files on every poll. Remote bytes were verified before
+                # writing this receipt, so an unchanged release only needs its index.
+                verify_live(old, stage, full=False)
+                return "Already verified " + serial
 
         old_size = sum(v["size"] for v in old["images"]) if old else 0
         required = meta["size"] + 3 * MAX_IMAGE + old_size + 64 * MIB

@@ -61,6 +61,9 @@ jobs:
         run: |
           for f in common/setup-base.sh podman/entrypoint.sh scripts/*.sh; do bash -n "$f"; done
           python3 -m py_compile scripts/*.py
+          sed "s|@SERVER@|$PWD/incus-server|g" deploy/alpine-base-sync.service > "$RUNNER_TEMP/alpine-base-sync.service"
+          cp deploy/alpine-base-sync.timer "$RUNNER_TEMP/"
+          systemd-analyze verify "$RUNNER_TEMP/alpine-base-sync."{service,timer}
           bash scripts/test-alpine-policy.sh
           python3 -m unittest discover -v -s scripts -p 'test_*.py'
       - name: Validate combined Alpine and Debian simple-streams
@@ -132,6 +135,10 @@ jobs:
           mkdir -p output/podman
           podman save -o "output/podman/${{ matrix.image }}-${{ matrix.version }}-podman.tar" \
             "localhost/${{ matrix.image }}:${{ matrix.version }}-test"
+          podman rm -f image-ci-test
+          podman rmi "localhost/${{ matrix.image }}:${{ matrix.version }}-test"
+          podman load -i "output/podman/${{ matrix.image }}-${{ matrix.version }}-podman.tar"
+          podman image exists "localhost/${{ matrix.image }}:${{ matrix.version }}-test"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.distro }}-${{ matrix.version }}-podman
@@ -291,6 +298,16 @@ jobs:
                   meta[prefix+'sha256'] = hashlib.file_digest(f, 'sha256').hexdigest()
           (root/'runman-release.json').write_text(json.dumps(meta, indent=2) + '\n')
           assert len(list(root.iterdir())) == 13
+          # Rehearse the production parsers against the actual release bytes.
+          import runpy, tempfile
+          sync = runpy.run_path('scripts/sync_streams.py')
+          with tempfile.TemporaryDirectory() as temp:
+              stage = pathlib.Path(temp)
+              sync['unpack'](root/'incus-streams.tar.gz', stage/'tree', meta['serial'])
+              assert sync['inspect_tree'](stage/'tree')[0] == meta['serial']
+              (stage/'feed').mkdir()
+              feed = sync['feed']['unpack'](root/'runman-feed.tar.gz', stage/'feed', meta['serial'])
+              assert feed == json.loads(pathlib.Path('incus-server/www/runman/images.json').read_bytes())
           print(meta)
           PY
           jq -c '.images[]' incus-server/www/runman/images.json
@@ -355,7 +372,11 @@ jobs:
               if [[ "$GITHUB_REF" == refs/heads/main ]]; then
                 test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
               fi
-              podman push --retry 3 --digestfile "$RUNNER_TEMP/digest" "$source_image" "docker://$remote:$tag"
+              for attempt in 1 2 3; do
+                if podman push --digestfile "$RUNNER_TEMP/digest" "$source_image" "docker://$remote:$tag"; then break; fi
+                if [[ $attempt == 3 ]]; then exit 1; fi
+                sleep 5
+              done
               echo "$remote:$tag $(cat "$RUNNER_TEMP/digest")"
             done
           done

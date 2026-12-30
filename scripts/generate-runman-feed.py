@@ -40,6 +40,13 @@ def main() -> int:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    pointer = args.output_dir / "images.json"
+    if pointer.is_symlink():
+        parser.error("refusing to replace a symlink")
+    if pointer.exists():
+        previous = json.loads(pointer.read_bytes())
+        if any(re.fullmatch(r"[0-9]+_[0-9]+", row["serial"]) for row in previous["images"]):
+            parser.error("use the verified synchronizer to update an existing production feed")
     entries = []
     for arch in ("amd64", "arm64"):
         name = f"rootfs-alpine-{arch}-{args.serial}.tar.zst"

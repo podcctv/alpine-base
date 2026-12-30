@@ -95,6 +95,9 @@ def main() -> int:
     build_id = args.build_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     out_root = os.path.abspath(args.output_dir)
     streams_dir = os.path.join(out_root, "streams", "v1")
+    if (os.path.exists(os.path.join(out_root, "..", ".streams-backups", "current.json"))
+            or os.path.exists(os.path.join(out_root, "..", ".runman-backups", "last-verified.json"))):
+        sys.exit("Use the verified synchronizer to update a managed mirror")
     if args.clean:
         for generated in (os.path.join(out_root, "streams"), os.path.join(out_root, "images")):
             shutil.rmtree(generated, ignore_errors=True)
