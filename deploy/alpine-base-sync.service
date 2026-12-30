@@ -1,0 +1,22 @@
+[Unit]
+Description=Verify Alpine Base continuous and refresh Runman and Incus mirrors
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/usr/local/lib/alpine-base-sync
+ExecStart=/usr/bin/python3 -I sync_runman.py --www @SERVER@/www
+ExecStart=/usr/bin/python3 -I sync_streams.py --www @SERVER@/www
+ExecStart=/usr/bin/python3 -I check-mirror.py @SERVER@
+TimeoutStartSec=30min
+TimeoutStopSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=@SERVER@
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0022

@@ -21,13 +21,13 @@ Usage:
     ./scripts/generate-streams.py \
         --input-dir output/incus \
         --output-dir incus-server/www \
-        --version 3.24
+        --version 3.25
 
 Then point a static server at <output-dir> so that
 <base-url>/streams/v1/index.json is reachable, and run on the client:
 
     incus remote add myrepo <base-url> --protocol=simplestreams
-    incus launch myrepo:alpine/3.24 my-instance
+    incus launch myrepo:alpine/3.25 my-instance
 """
 import argparse
 import hashlib
@@ -79,7 +79,7 @@ def main() -> int:
     ap.add_argument("--output-dir", default="incus-server/www",
                     help="Web root; simple-streams tree is written under <out>/streams/v1")
     ap.add_argument("--version", default=None,
-                    help="Alpine release, e.g. 3.24 (defaults to VERSION file)")
+                    help="Alpine release, e.g. 3.25 (defaults to VERSION file)")
     ap.add_argument("--arch", default=DEFAULT_ARCH)
     ap.add_argument("--variant", default=DEFAULT_VARIANT)
     ap.add_argument("--build-id", default=None,
@@ -95,6 +95,9 @@ def main() -> int:
     build_id = args.build_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     out_root = os.path.abspath(args.output_dir)
     streams_dir = os.path.join(out_root, "streams", "v1")
+    if (os.path.exists(os.path.join(out_root, "..", ".streams-backups", "current.json"))
+            or os.path.exists(os.path.join(out_root, "..", ".runman-backups", "last-verified.json"))):
+        sys.exit("Use the verified synchronizer to update a managed mirror")
     if args.clean:
         for generated in (os.path.join(out_root, "streams"), os.path.join(out_root, "images")):
             shutil.rmtree(generated, ignore_errors=True)
@@ -109,7 +112,10 @@ def main() -> int:
         version = args.version
         if not version:
             ver_file = os.path.join(os.path.dirname(__file__), "..", "VERSION")
-            version = open(ver_file, encoding="utf-8").read().strip() if os.path.isfile(ver_file) else "3.24"
+            if not os.path.isfile(ver_file):
+                ap.error("VERSION missing; specify --version explicitly")
+            with open(ver_file, encoding="utf-8") as stream:
+                version = stream.read().strip()
         specs = [f"{DEFAULT_OS}:{version}:{args.input_dir}"]
 
     products = {}

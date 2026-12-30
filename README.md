@@ -1,11 +1,11 @@
-# Alpine Base 3.24 + Debian Base 13
+# Alpine Base 3.25 + Debian Base 13
 
-一套可重复构建的 Alpine 3.24 与 Debian 13 基础镜像源码；每个发行版均同时产出 **Incus System Container** 和 **Podman OCI** 镜像。
+一套可重复构建的 Alpine 3.25 与 Debian 13 基础镜像源码；每个发行版均同时产出 **Incus System Container** 和 **Podman OCI** 镜像。
 
 [![Build](https://github.com/podcctv/alpine-base/actions/workflows/build.yml/badge.svg)](https://github.com/podcctv/alpine-base/actions/workflows/build.yml)
 [![Release](https://img.shields.io/github/v/release/podcctv/alpine-base?label=release)](https://github.com/podcctv/alpine-base/releases)
 [![License](https://img.shields.io/github/license/podcctv/alpine-base)](LICENSE)
-[![Alpine](https://img.shields.io/badge/Alpine-3.24-blue)](https://www.alpinelinux.org/)
+[![Alpine](https://img.shields.io/badge/Alpine-3.25-blue)](https://www.alpinelinux.org/)
 [![GHCR](https://img.shields.io/badge/GHCR-alpine--base-blue)](https://github.com/podcctv/alpine-base/pkgs/container/alpine-base)
 
 ## 核心目标
@@ -14,7 +14,7 @@
 
 ## 特性
 
-- Alpine v3.24，官方支持至 2028-06-01
+- Alpine v3.25，OpenSSH 由 `alpine.lock` 精确锁定
 - 统一 sshd_config：`PermitRootLogin yes` + `PasswordAuthentication yes`
 - Incus 镜像内置 OpenRC + cloud-init，启动时可注入密码、静态 IPv4/IPv6 和 SSH 配置
 - 镜像不含固定密码、SSH 私钥、Host Key — 每实例独立生成
@@ -27,7 +27,7 @@
 
 ```
 alpine-base/
-├── VERSION                    # Alpine 主版本 (3.24)
+├── VERSION                    # Alpine 主版本 (3.25)
 ├── debian/                    # Debian 13 的 Containerfile、Incus 定义与版本
 ├── .gitignore
 ├── .gitattributes             # 强制脚本 LF 行尾
@@ -93,10 +93,10 @@ alpine-base/
 # 导入 Image Store
 incus image import output/incus/alpine/amd64/incus.tar.xz \
   output/incus/alpine/amd64/rootfs.squashfs \
-  --alias alpine/3.24-test
+  --alias alpine/3.25-test
 
 # 启动实例
-incus launch alpine/3.24-test alpine-ssh-test
+incus launch alpine/3.25-test alpine-ssh-test
 
 # 设置 root 密码
 PASS='YourStrongPassword'
@@ -125,7 +125,7 @@ printf '%s' 'YourStrongPassword' > /tmp/root_password
 podman secret create alpine_root_password /tmp/root_password
 podman run -d --name alpine-test -p 2222:22 \
   --secret alpine_root_password,target=root_password \
-  localhost/alpine-base:3.24-test
+  localhost/alpine-base:3.25-test
 
 # SSH 测试
 ssh -p 2222 -o PreferredAuthentications=password -o PubkeyAuthentication=no root@127.0.0.1
@@ -137,53 +137,50 @@ ssh -p 2222 -o PreferredAuthentications=password -o PubkeyAuthentication=no root
 `scripts/serve-incus.sh` 会自动准备镜像树（优先用已生成的 `incus-server/www`，
 其次本地 `output/incus` 构建产物，最后回退到 GitHub Release 的 `incus-streams.tar.gz`），
 再用 Docker 启动 nginx 静态源。`incus-server/www` 以只读卷挂载进容器，
-因此「更新镜像」= 更新镜像树 + 重建容器，无需重建 nginx 镜像。
+生产同步只更新挂载目录，nginx 可以持续提供服务。
 
 ### 首次部署（一键）
 
 ```bash
 git clone https://github.com/podcctv/alpine-base.git
 cd alpine-base
-./scripts/serve-incus.sh          # 取镜像树 + docker compose up -d --build --force-recreate
+./scripts/serve-incus.sh          # 取镜像树 + docker compose up -d --build
 ```
 
 部署完成后本地 `http://localhost:8080/streams/v1/index.json` 即为镜像源入口。
 
-### 更新（一键）
+### 生产同步
+
+`main` 推送、每周一 09:27（北京时间）或手动运行主分支工作流时，CI 生成并验证 13 个发布文件。
+测试分支、PR 和版本标签不能更新滚动镜像。生产端每 30 分钟检查一次，附加 0 至 90 秒随机延迟。
+代码与镜像分开更新。安装程序只复制已核对提交中的同步器，定时任务不拉取或执行新代码。
+
+在现有生产镜像站的干净检出中，核对已通过测试的提交和域名后运行以下命令。
+安装会先执行一次完整同步，成功后启用定时器。
 
 ```bash
-git pull
-./scripts/serve-incus.sh --download   # 强制拉取 main 的 continuous 镜像树并重建容器
+sudo bash scripts/install-mirror-sync.sh "$(git rev-parse HEAD)"
+sudo systemctl status alpine-base-sync.timer
+sudo journalctl -u alpine-base-sync.service -n 60 --no-pager
+# 手动触发同一流程
+sudo systemctl start alpine-base-sync.service
 ```
 
-需要固定到稳定版本时可显式指定 tag：
+如需单独同步，`sudo bash scripts/update-runman-feed.sh` 只更新 Runman，
+`sudo python3 -I scripts/sync_streams.py --www incus-server/www` 只更新 Incus。
+`serve-incus.sh --download` 在已有镜像站只同步 Incus，会检查并启动 Docker 服务。
+同步器只接受 `continuous`。部署其他标签请使用独立目录，禁止将归档直接覆盖到线上目录。
 
-```bash
-./scripts/serve-incus.sh --download --release-tag v1.0.0
-```
-
-也可用环境变量 `ALPINE_BASE_RELEASE_TAG=v1.0.0`。默认使用 `continuous`；GitHub 的
-`releases/latest` 会忽略 prerelease，因此不适合用于获取随 `main` 滚动更新的镜像。
-
-- 已有本地构建产物（`output/incus` 或已生成的 `incus-server/www`）时，直接
-  `./scripts/serve-incus.sh` 即可；脚本会复用已有镜像树、仅重建容器（幂等）。
-- 重新构建了 Incus 镜像后想对外生效：`build-incus.sh` → `serve-incus.sh` 一条龙即可。
-- 仅更新镜像树（不重拉容器也可）：`docker compose -f incus-server/docker-compose.yml up -d --force-recreate`。
+主机需要 Linux、systemd、Python 3.9 以上和 curl。生产同步验证本机回环地址和
+`https://alpine-incus-base.428048.xyz`，自建站需先审查并调整 `sync_runman.py` 的 ORIGINS。
+备份与 www 在同一文件系统，位于 Web 根以外。定期检查磁盘余量，保留已发布的下载地址。
+详见 [发布和故障处理](docs/versioning.md)。
 
 ### 停服
 
 ```bash
+sudo systemctl disable --now alpine-base-sync.timer
 ./scripts/serve-incus.sh --stop
-```
-
-### 不依赖仓库的一键起（仅用 Release 资产）
-
-若只是想快速起一个镜像源、不想 clone 整个仓库，可只用 Release 提供的静态树 + 内置 compose：
-
-```bash
-curl -fSL -O https://github.com/podcctv/alpine-base/releases/download/continuous/incus-streams.tar.gz
-mkdir -p incus-server/www && tar -xzf incus-streams.tar.gz -C incus-server/www
-cd incus-server && docker compose up -d --build
 ```
 
 ### 客户端接入
@@ -192,7 +189,7 @@ cd incus-server && docker compose up -d --build
 
 ```bash
 incus remote add alpine-base http://<镜像源主机>:8080 --protocol=simplestreams
-incus launch alpine-base:alpine/3.24 my-instance
+incus launch alpine-base:alpine/3.25 my-instance
 ```
 
 完整原理、多镜像托管与签名见下方「Incus 镜像仓库」一节。
@@ -201,9 +198,9 @@ incus launch alpine-base:alpine/3.24 my-instance
 
 | 类型 | 格式 | 说明 |
 |------|------|------|
-| Alpine stable | `3.24` | 滚动稳定 tag |
+| Alpine stable | `3.25` | 滚动稳定 tag |
 | `latest` | `latest` | 每次 `main` 构建的最新镜像，方便测试 |
-| 不可变版本 | `3.24-v1.0.0` | 不可变制品，生产推荐 |
+| 不可变版本 | `3.25-v1.0.0` | 不可变制品，生产推荐 |
 | Git Tag | `v1.0.0` | 与不可变镜像对应，触发 Release |
 
 详见 [docs/versioning.md](docs/versioning.md)。
@@ -225,7 +222,7 @@ incus launch alpine-base:alpine/3.24 my-instance
 
 ## 技术栈
 
-- [Alpine Linux 3.24](https://www.alpinelinux.org/)
+- [Alpine Linux 3.25](https://www.alpinelinux.org/)
 - [distrobuilder](https://github.com/lxc/distrobuilder)
 - [Incus](https://linuxcontainers.org/incus/)
 - [Podman](https://podman.io/)
@@ -243,10 +240,10 @@ incus launch alpine-base:alpine/3.24 my-instance
 podman pull ghcr.io/podcctv/alpine-base:latest
 
 # 滚动稳定版（固定 Alpine 大版本）
-podman pull ghcr.io/podcctv/alpine-base:3.24
+podman pull ghcr.io/podcctv/alpine-base:3.25
 
 # 不可变版本（可追溯到具体构建，推荐生产使用）
-podman pull ghcr.io/podcctv/alpine-base:3.24-v1.0.0
+podman pull ghcr.io/podcctv/alpine-base:3.25-v1.0.0
 
 # Debian 13（同样提供 latest、13 与不可变 tag）
 podman pull ghcr.io/podcctv/debian-base:13
@@ -260,17 +257,17 @@ podman pull ghcr.io/podcctv/debian-base:13
 
 ```bash
 # 下载最新 main 分支的 continuous 构建（无需任何登录）
-curl -fSL -O https://github.com/podcctv/alpine-base/releases/download/continuous/alpine-base-3.24-podman.tar
+curl -fSL -O https://github.com/podcctv/alpine-base/releases/download/continuous/alpine-base-3.25-podman.tar
 
 # 加载到本地 Podman
-podman load -i alpine-base-3.24-podman.tar
+podman load -i alpine-base-3.25-podman.tar
 
 # 启动（密码通过 secret 注入，不烧进镜像）
 printf '%s' '你的强密码' > /tmp/root_password
 podman secret create alpine_root_password /tmp/root_password
 podman run -d --name alpine -p 2222:22 \
   --secret alpine_root_password,target=root_password \
-  localhost/alpine-base:3.24-test
+  localhost/alpine-base:3.25-test
 ```
 
 或从 GHCR 拉取（需要 GHCR 包 Public 或登录）：
@@ -280,17 +277,17 @@ printf '%s' '你的强密码' > /tmp/root_password
 podman secret create alpine_root_password /tmp/root_password
 podman run -d --name alpine -p 2222:22 \
   --secret alpine_root_password,target=root_password \
-  ghcr.io/podcctv/alpine-base:3.24
+  ghcr.io/podcctv/alpine-base:3.25
 ```
 
 > **Release 资产速查**
 >
 > | 产物 | Release tag | 用途 |
 > |---|---|---|
-> | `alpine-base-3.24-podman.tar` | `continuous` / `v*` | `podman load -i` 直接加载 |
+> | `alpine-base-3.25-podman.tar` | `continuous` / `v*` | `podman load -i` 直接加载 |
 > | `debian-base-13-podman.tar` | `continuous` / `v*` | Debian OCI，`podman load -i` 直接加载 |
 > | `incus.tar.xz` + `rootfs.squashfs` | `continuous` / `v*` | Alpine `incus image import`（兼容旧名称） |
-> | `alpine-3.24-arm64-incus.tar.xz` + `alpine-3.24-arm64-rootfs.squashfs` | `continuous` / `v*` | Alpine ARM64 `incus image import` |
+> | `alpine-3.25-arm64-incus.tar.xz` + `alpine-3.25-arm64-rootfs.squashfs` | `continuous` / `v*` | Alpine ARM64 `incus image import` |
 > | `debian-13-incus.tar.xz` + `debian-13-rootfs.squashfs` | `continuous` / `v*` | Debian `incus image import` |
 > | `debian-13-arm64-incus.tar.xz` + `debian-13-arm64-rootfs.squashfs` | `continuous` / `v*` | Debian ARM64 `incus image import` |
 > | `incus-streams.tar.gz` | `continuous` / `v*` | 自建 simple-streams 镜像源 |
@@ -302,20 +299,20 @@ podman run -d --name alpine -p 2222:22 \
 清单在两种架构的归档生成后才写出。
 Release 也单独发布较小的 `runman-feed.tar.gz`，生产镜像机可运行
 `sudo bash ./scripts/update-runman-feed.sh` 只更新 `/runman`，验证公网清单后保留旧 feed 目录供回滚，
-不必重新暂存完整的 Incus 镜像树；下载前会要求 `/tmp` 与镜像树所在分区各至少有 200 MiB 可用空间。
+同步器根据产物大小检查可用空间，并用 `runman-release.json` 绑定提交、序号、版本、大小和 SHA-256。
 
 ### Incus（从 Release 产物或 CI 产物导入）
 
 Incus 是 System Container，**不进 GHCR**（GHCR 只存 OCI 镜像）。两种方式获取：
 
 - **Release 资产**：到 [Releases](https://github.com/podcctv/alpine-base/releases) 下载 `incus.tar.xz` + `rootfs.squashfs`
-- **CI 产物**：到 Actions → 最新 `Build & Test` → 下载带架构的产物，例如 `alpine-3.24-arm64-incus`
+- **CI 产物**：到 Actions → 最新 `Build & Test` → 下载带架构的产物，例如 `alpine-3.25-arm64-incus`
 
 导入到本机 Incus：
 
 ```bash
-incus image import incus.tar.xz rootfs.squashfs --alias alpine/3.24-test
-incus launch alpine/3.24-test my-vm
+incus image import incus.tar.xz rootfs.squashfs --alias alpine/3.25-test
+incus launch alpine/3.25-test my-vm
 printf 'root:%s\n' '你的强密码' | incus exec my-vm -- chpasswd
 ```
 
@@ -340,8 +337,8 @@ release 在同一天更新时出现新清单与旧缓存文件的哈希错配。
 ```bash
 # 同时收录 Alpine/ Debian 的 amd64 与 arm64 原生构建
 ./scripts/generate-streams.py --clean \
-  --image alpine:3.24:amd64:output/incus/alpine/amd64 \
-  --image alpine:3.24:arm64:output/incus/alpine/arm64 \
+  --image alpine:3.25:amd64:output/incus/alpine/amd64 \
+  --image alpine:3.25:arm64:output/incus/alpine/arm64 \
   --image debian:13:amd64:output/incus/debian/amd64 \
   --image debian:13:arm64:output/incus/debian/arm64 \
   --output-dir incus-server/www
@@ -381,8 +378,8 @@ docker compose up -d --build
 # 添加为 simplestreams 镜像源
 incus remote add alpine-base http://<镜像源主机>:8080 --protocol=simplestreams
 
-# 直接启动（alias: alpine/3.24）
-incus launch alpine-base:alpine/3.24 my-instance
+# 直接启动（alias: alpine/3.25）
+incus launch alpine-base:alpine/3.25 my-instance
 
 # Debian alias: debian/13
 incus launch alpine-base:debian/13 my-debian-instance
@@ -398,12 +395,8 @@ ssh root@<实例IP>     # IP 用 incus list 查
 
 ### 4. 更新镜像
 
-重新构建 → 重新生成树 → 重启服务即可，客户端下次 `incus launch` 自动拿到新版本：
-
-```bash
-./scripts/build-all.sh
-./scripts/serve-incus.sh        # 生成 + docker compose up -d
-```
+在生产镜像站运行 `sudo systemctl start alpine-base-sync.service`。已创建的实例保持原状。
+本地生成与打包命令仅适用于独立测试目录，生产端只接受经过完整校验的发布批次。
 
 ### 5. 拉取自定义精选镜像（在一个源里托管你的精选集）
 
@@ -415,9 +408,9 @@ simple-streams 支持在同一个镜像源里挂多份镜像，每份对应一�
 # 在装有 Incus 的构建机上，导入多张镜像并起不同 alias
 incus image import output/incus/alpine/amd64/incus.tar.xz \
   output/incus/alpine/amd64/rootfs.squashfs \
-  --alias alpine/3.24/base
+  --alias alpine/3.25/base
 incus image import ./other/incus-dev.tar.xz ./other/rootfs.squashfs \
-  --alias alpine/3.24/dev
+  --alias alpine/3.25/dev
 
 # 重新生成 simple-streams 树（扫描本地镜像库里匹配规则的全部镜像）
 ./scripts/generate-streams.py \
@@ -432,8 +425,8 @@ cd incus-server && docker compose up -d --build
 
 ```bash
 incus remote add alpine-base http://<镜像源>:8080 --protocol=simplestreams
-incus launch alpine-base:alpine/3.24/base my-base
-incus launch alpine-base:alpine/3.24/dev  my-dev
+incus launch alpine-base:alpine/3.25/base my-base
+incus launch alpine-base:alpine/3.25/dev  my-dev
 ```
 
 > `generate-streams.py` 兼容单一 Alpine 的旧 `--input-dir` 及
@@ -465,15 +458,15 @@ runman-agent 的 Podman 后端用 `req.OsImage` 作为**任意 OCI 引用**直�
 
 ```bash
 # 方式一：直接拉 GHCR（需 GHCR 包设为 Public，或母鸡已登录 ghcr.io）
-podman pull ghcr.io/podcctv/alpine-base:3.24
+podman pull ghcr.io/podcctv/alpine-base:3.25
 podman pull ghcr.io/podcctv/debian-base:13
 
 # 方式二：从 Release 下载 tar 包再 load（完全免登录）
-curl -fSL -O https://github.com/podcctv/alpine-base/releases/download/continuous/alpine-base-3.24-podman.tar
-podman load -i alpine-base-3.24-podman.tar
+curl -fSL -O https://github.com/podcctv/alpine-base/releases/download/continuous/alpine-base-3.25-podman.tar
+podman load -i alpine-base-3.25-podman.tar
 ```
 
-之后在创建 runman 实例时把镜像引用填为 `ghcr.io/podcctv/alpine-base:3.24` 或
+之后在创建 runman 实例时把镜像引用填为 `ghcr.io/podcctv/alpine-base:3.25` 或
 `ghcr.io/podcctv/debian-base:13`（也可填写对应的本地 test 标签）。两者均内置 `openssh` 与一致
 sshd 策略，runman 注入 root 密码后即可 SSH 登录。
 
@@ -494,10 +487,10 @@ runman-agent 的 Incus 后端默认从 `https://images.linuxcontainers.org` 拉 
 
    ARCH=amd64   # 或 arm64
    incus image import incus.tar.xz rootfs.squashfs \
-     --alias alpine/3.24/cloud/${ARCH}/ready
+     --alias alpine/3.25/cloud/${ARCH}/ready
    ```
 
-2. 创建实例时把 `OsImage` 指定为 `alpine/3.24/cloud`：runman 会优先使用本地已存在的
+2. 创建实例时把 `OsImage` 指定为 `alpine/3.25/cloud`：runman 会优先使用本地已存在的
    `.../ready` 别名，跳过从公网源重新构建，直接以 `alpine-base` 启动实例。
 
 > 若想让 runman 的 Incus 后端**直接从你的自建 simple-streams 源**拉取（而不是本地导入），
@@ -510,7 +503,7 @@ runman-agent 的 Incus 后端默认从 `https://images.linuxcontainers.org` 拉 
 |------|------|
 | 每月 | `git pull` → `./scripts/build-all.sh` → `test-ssh.sh` → `release.sh` |
 | 出现 CVE | 立即重构建 + 完整 SSH 验收 + 发 patch 版本 |
-| 升级大版本 | 3.24 → 3.25 时**新建独立 alias/tag**，不要覆盖 3.24 |
+| 升级大版本 | 迁移到新分支时建立独立 alias/tag，保留旧的 3.24 标签 |
 
 ## License
 

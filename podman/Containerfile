@@ -1,4 +1,4 @@
-FROM docker.io/library/alpine:3.24
+FROM docker.io/library/alpine:3.25
 
 # Install base packages (shared with Incus via common/packages.txt)
 RUN apk add --no-cache \

@@ -3,7 +3,7 @@
 #
 # Incus pulls images over the simple-streams protocol. This script stands up a
 # static simple-streams server (nginx in Docker) so any Incus host on the network
-# can `incus launch alpine-base:alpine/3.24` or
+# can `incus launch alpine-base:alpine/3.25` or
 # `incus launch alpine-base:debian/13` straight from your machine.
 #
 # It automatically obtains the image tree (in order of preference):
@@ -14,22 +14,20 @@
 #
 # Usage:
 #   ./scripts/serve-incus.sh            # deploy or update (idempotent)
-#   ./scripts/serve-incus.sh --download # force re-download from `continuous`
-#   ./scripts/serve-incus.sh --download --release-tag v1.0.0
+#   ./scripts/serve-incus.sh --download # sync Incus from `continuous`
 #   ./scripts/serve-incus.sh --stop     # stop the server
 #
 # After it is up, on any Incus host:
 #   incus remote add alpine-base http://<this-host>:8080 --protocol=simplestreams
-#   incus launch alpine-base:alpine/3.24 my-instance
+#   incus launch alpine-base:alpine/3.25 my-instance
 
-set -eu
+set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 PORT=8080
 REMOTE_NAME=alpine-base
-OWNER_REPO="podcctv/alpine-base"
 WWW_DIR="incus-server/www"
 RELEASE_TAG="${ALPINE_BASE_RELEASE_TAG:-continuous}"
 
@@ -50,16 +48,16 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-case "$RELEASE_TAG" in
-  *[!A-Za-z0-9._-]*|'')
-    echo "ERROR: invalid release tag '$RELEASE_TAG'"
-    exit 1
-    ;;
-esac
+if [ "$STOP" = 0 ] && [ "$RELEASE_TAG" != continuous ]; then
+  echo "ERROR: only a verified continuous release can update this mirror" >&2
+  exit 1
+fi
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "ERROR: '$1' is required but not found."; exit 1; }; }
 
 prepare_local_runman_feed() {
+  # Local builds are for first use only. Never replace a published feed.
+  if [ -e "$WWW_DIR/runman" ] || [ -L "$WWW_DIR/runman" ]; then return; fi
   if [ -s output/incus/alpine/amd64/rootfs.squashfs ] \
       && [ -s output/incus/alpine/arm64/rootfs.squashfs ]; then
     echo "[runman] generating the Alpine feed for Rust v2 from local Incus rootfs ..."
@@ -103,7 +101,13 @@ fi
 ensure_streams() {
   # `www` is gitignored, so it may not exist on a fresh clone — create it first
   # so the download/extract and local-generate steps can write into it.
+  [ ! -L "$WWW_DIR" ] || { echo "ERROR: refusing a web-root symlink"; exit 1; }
   mkdir -p "$WWW_DIR"
+  if [ "$FORCE_DOWNLOAD" = 1 ] && [ -f "$WWW_DIR/streams/v1/index.json" ]; then
+    # Never unpack an entire bundle over a running mirror.
+    python3 -I scripts/sync_streams.py --www "$WWW_DIR"
+    return
+  fi
   if [ "$FORCE_DOWNLOAD" = 0 ] && [ -f "$WWW_DIR/streams/v1/index.json" ]; then
     validate_runman_feed_if_present "$WWW_DIR"
     if [ ! -f "$WWW_DIR/runman/images.json" ]; then
@@ -115,8 +119,9 @@ ensure_streams() {
     echo "[streams] using existing tree at $WWW_DIR"
     return
   fi
-  if [ "$FORCE_DOWNLOAD" = 0 ]; then
-    set -- --clean --output-dir "$WWW_DIR"
+  if [ "$FORCE_DOWNLOAD" = 0 ] && [ ! -e "$WWW_DIR/streams" ] && [ ! -L "$WWW_DIR/streams" ] \
+    && [ ! -e "$WWW_DIR/images" ] && [ ! -L "$WWW_DIR/images" ]; then
+    set -- --output-dir "$WWW_DIR"
     FOUND_LOCAL=0
     for spec in \
       "alpine:$(tr -d '[:space:]' < VERSION):amd64:output/incus/alpine/amd64" \
@@ -141,39 +146,10 @@ ensure_streams() {
       return
     fi
   fi
-  echo "[streams] downloading incus-streams.tar.gz from release '$RELEASE_TAG' ..."
-  TMP="$(mktemp -d)"
-  ASSET="incus-streams.tar.gz"
-  # `continuous` is rebuilt from every main push.  GitHub's `/latest/` endpoint
-  # deliberately ignores prereleases, so using it here would silently serve an
-  # older stable build instead of the just-built rolling image.
-  ASSET_URL="https://github.com/$OWNER_REPO/releases/download/$RELEASE_TAG/$ASSET"
-  if command -v curl >/dev/null 2>&1; then
-    curl --retry 3 --retry-all-errors -fSL "$ASSET_URL" -o "$TMP/$ASSET" || true
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$TMP/$ASSET" "$ASSET_URL" || true
-  fi
-  # Fallback to gh only if the public download did not produce a file
-  #    (e.g. private repo, or the asset name changed).
-  if [ ! -s "$TMP/$ASSET" ]; then
-    echo "[streams] public download failed, retrying with 'gh' ..."
-    need gh
-    gh release download "$RELEASE_TAG" --repo "$OWNER_REPO" --pattern "$ASSET" --dir "$TMP" \
-      || { echo "ERROR: failed to download $ASSET (need network + 'gh' auth for private repos)."; rm -rf "$TMP"; exit 1; }
-  fi
-
-  # Validate in a temporary directory before replacing live metadata.  This
-  # prevents a partial/corrupt download from taking a healthy mirror offline.
-  need python3
-  mkdir -p "$TMP/tree"
-  tar -xzf "$TMP/$ASSET" -C "$TMP/tree"
-  python3 "$REPO_ROOT/scripts/validate-streams.py" "$TMP/tree"
-  validate_runman_feed_if_present "$TMP/tree"
-  cp -a "$TMP/tree/." "$WWW_DIR/"
-  rm -rf "$TMP"
-  echo "[streams] validated and extracted to $WWW_DIR"
-  if [ ! -f "$WWW_DIR/runman/images.json" ]; then
-    echo "[runman] selected Release has no Runman feed; Rust v2 cannot pull images from this tree yet."
+  echo "[streams] bootstrapping from verified continuous assets ..."
+  python3 -I scripts/sync_streams.py --www "$WWW_DIR" --bootstrap
+  if [ ! -e "$WWW_DIR/runman" ] && [ ! -L "$WWW_DIR/runman" ]; then
+    python3 -I scripts/sync_runman.py --www "$WWW_DIR" --bootstrap
   fi
 }
 
@@ -191,7 +167,7 @@ fi
 # --- Build + start ---
 echo ""
 echo "[docker] building + starting on :$PORT ..."
-(cd "$REPO_ROOT/incus-server" && $DC up -d --build --force-recreate)
+(cd "$REPO_ROOT/incus-server" && $DC up -d --build)
 
 # --- Health check ---
 echo "[health] waiting for http://localhost:$PORT/streams/v1/index.json ..."
@@ -211,9 +187,9 @@ if [ -f "$WWW_DIR/runman/images.json" ]; then
 fi
 
 # --- Detect a LAN address for the client command ---
-HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 if [ -z "$HOST_IP" ]; then
-  HOST_IP="$(ip route get 1 2>/dev/null | awk '{print $7; exit}')"
+  HOST_IP="$(ip route get 1 2>/dev/null | awk '{print $7; exit}' || true)"
 fi
 [ -z "$HOST_IP" ] && HOST_IP="<host-ip>"
 
@@ -227,5 +203,5 @@ fi
 echo ""
 echo "On any Incus host, add this remote and launch:"
 echo "  incus remote add $REMOTE_NAME http://$HOST_IP:$PORT --protocol=simplestreams"
-echo "  incus launch $REMOTE_NAME:alpine/3.24 my-instance"
+echo "  incus launch $REMOTE_NAME:alpine/3.25 my-instance"
 echo "  incus launch $REMOTE_NAME:debian/13 my-debian-instance"

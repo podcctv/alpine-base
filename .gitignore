@@ -15,3 +15,7 @@ incus-server/www/streams/
 # Python cache
 __pycache__/
 *.pyc
+incus-server/www/images/
+incus-server/www/runman/
+incus-server/.streams-backups/
+incus-server/.runman-backups/
